@@ -1,0 +1,803 @@
+---
+title: "Stroke Prediction: A Predictive Modelling Project"
+author: "Yashaswini Malleshwarppa - 25248637"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    theme: cosmo
+    highlight: tango
+    code_folding: show
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 8,
+  fig.height = 5,
+  fig.align = "center"
+)
+```
+
+
+
+```{r}
+
+library(MASS)
+
+
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+
+
+library(caret)
+library(glmnet)
+library(randomForest)
+library(gbm)
+library(e1071)
+library(class)
+library(rpart)
+library(rpart.plot)
+
+library(pROC)
+library(PRROC)
+
+library(mice)
+
+library(dcurves)
+
+library(boot)
+
+set.seed(42)
+```
+
+## Data Loading
+
+```{r}
+df <- read.csv("healthcare-dataset-stroke-data.csv")
+```
+
+```{r}
+str(df)
+dim(df)
+```
+## Head
+```{r}
+head(df) %>%
+  kable(caption = "First 6 rows of the dataset") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+## Summary
+```{r}
+summary(df)
+```
+
+## Missing Data
+
+```{r}
+
+missing_summary <- data.frame(
+  Variable = names(df),
+  N_Missing = colSums(is.na(df)),
+  Pct_Missing = round(colSums(is.na(df)) / nrow(df) * 100, 2)
+)
+missing_summary %>%
+  filter(N_Missing > 0) %>%
+  kable(caption = "Variables with Missing Data") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+
+```{r}
+df$bmi <- as.numeric(as.character(df$bmi))
+cat("BMI missing after conversion:", sum(is.na(df$bmi)), "\n")
+cat("Percentage missing:", round(sum(is.na(df$bmi)) / nrow(df) * 100, 2), "%\n")
+```
+
+## Data Preprocessing
+
+```{r}
+
+df <- df %>% dplyr::select(-id)
+
+df <- df %>% filter(gender != "Other")
+
+df <- df %>%
+  mutate(
+    gender = factor(gender),
+    ever_married = factor(ever_married),
+    work_type = factor(work_type),
+    Residence_type = factor(Residence_type),
+    smoking_status = factor(smoking_status),
+    hypertension = factor(hypertension, levels = c(0, 1), labels = c("No", "Yes")),
+    heart_disease = factor(heart_disease, levels = c(0, 1), labels = c("No", "Yes")),
+    stroke = factor(stroke, levels = c(0, 1), labels = c("No", "Yes"))
+  )
+
+str(df)
+```
+
+## Exploratory Data Analysis
+
+```{r}
+table(df$stroke) %>%
+  kable(caption = "Outcome Distribution: Stroke") %>%
+  kable_styling(bootstrap_options = c("striped"), full_width = FALSE)
+
+cat("Stroke prevalence:", round(mean(df$stroke == "Yes") * 100, 2), "%\n")
+```
+
+```{r}
+ggplot(df, aes(x = age, fill = stroke)) +
+  geom_histogram(bins = 30, alpha = 0.7, position = "identity") +
+  scale_fill_manual(values = c("steelblue", "tomato")) +
+  labs(title = "Age Distribution by Stroke Status",
+       x = "Age", y = "Count", fill = "Stroke") +
+  theme_minimal()
+```
+
+```{r}
+ggplot(df, aes(x = avg_glucose_level, fill = stroke)) +
+  geom_histogram(bins = 40, alpha = 0.7, position = "identity") +
+  scale_fill_manual(values = c("steelblue", "tomato")) +
+  labs(title = "Average Glucose Level by Stroke Status",
+       x = "Average Glucose Level", y = "Count", fill = "Stroke") +
+  theme_minimal()
+```
+
+```{r}
+ggplot(df %>% filter(!is.na(bmi)), aes(x = bmi, fill = stroke)) +
+  geom_histogram(bins = 30, alpha = 0.7, position = "identity") +
+  scale_fill_manual(values = c("steelblue", "tomato")) +
+  labs(title = "BMI Distribution by Stroke Status",
+       x = "BMI", y = "Count", fill = "Stroke") +
+  theme_minimal()
+```
+
+```{r}
+cat_vars <- c("gender", "hypertension", "heart_disease", "ever_married",
+              "work_type", "Residence_type", "smoking_status")
+
+for (v in cat_vars) {
+  p <- ggplot(df, aes(x = .data[[v]], fill = stroke)) +
+    geom_bar(position = "fill") +
+    scale_fill_manual(values = c("steelblue", "tomato")) +
+    labs(title = paste("Stroke Proportion by", v),
+         x = v, y = "Proportion", fill = "Stroke") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+  print(p)
+}
+```
+
+## HAndling missing data
+
+
+```{r}
+df_mean_imp <- df
+df_mean_imp$bmi[is.na(df_mean_imp$bmi)] <- mean(df_mean_imp$bmi, na.rm = TRUE)
+
+mice_imp <- mice(df, m = 5, method = "pmm", maxit = 10, seed = 42, printFlag = FALSE)
+
+df_mice_imp <- complete(mice_imp, 1)
+
+cat("Mean imputation - BMI missing:", sum(is.na(df_mean_imp$bmi)), "\n")
+cat("MICE imputation - BMI missing:", sum(is.na(df_mice_imp$bmi)), "\n")
+```
+
+```{r}
+compare_df <- bind_rows(
+  df %>% filter(!is.na(bmi)) %>% mutate(Source = "Original (complete cases)"),
+  df_mean_imp %>% mutate(Source = "Mean Imputed"),
+  df_mice_imp %>% mutate(Source = "MICE Imputed")
+)
+
+ggplot(compare_df, aes(x = bmi, fill = Source)) +
+  geom_density(alpha = 0.4) +
+  labs(title = "BMI Distribution: Original vs Imputation Methods",
+       x = "BMI", y = "Density") +
+  theme_minimal()
+```
+
+##Training and testing
+```{r}
+data <- df_mice_imp
+
+set.seed(42)
+train_index <- createDataPartition(data$stroke, p = 0.7, list = FALSE)
+train_data <- data[train_index, ]
+test_data <- data[-train_index, ]
+
+cat("Training set:", nrow(train_data), "observations\n")
+cat("Test set:", nrow(test_data), "observations\n")
+cat("Training stroke prevalence:", round(mean(train_data$stroke == "Yes") * 100, 2), "%\n")
+cat("Test stroke prevalence:", round(mean(test_data$stroke == "Yes") * 100, 2), "%\n")
+```
+
+```{r}
+ctrl <- trainControl(
+  method = "repeatedcv",
+  number = 10,
+  repeats = 3,
+  classProbs = TRUE,
+  summaryFunction = twoClassSummary,
+  savePredictions = "final"
+)
+```
+
+```{r}
+model_lr <- train(
+  stroke ~ .,
+  data = train_data,
+  method = "glm",
+  family = "binomial",
+  trControl = ctrl,
+  metric = "ROC"
+)
+
+summary(model_lr$finalModel)
+```
+
+```{r}
+cat("Logistic Regression CV Results:\n")
+cat("AUC:", round(max(model_lr$results$ROC), 4), "\n")
+cat("Sensitivity:", round(max(model_lr$results$Sens), 4), "\n")
+cat("Specificity:", round(max(model_lr$results$Spec), 4), "\n")
+```
+
+##Ridge and Lasso 
+
+```{r}
+x_train <- model.matrix(stroke ~ ., data = train_data)[, -1]
+y_train <- ifelse(train_data$stroke == "Yes", 1, 0)
+
+x_test <- model.matrix(stroke ~ ., data = test_data)[, -1]
+y_test <- ifelse(test_data$stroke == "Yes", 1, 0)
+```
+
+### Ridge Regression
+
+```{r}
+set.seed(42)
+cv_ridge <- cv.glmnet(x_train, y_train, family = "binomial", alpha = 0, nfolds = 10)
+plot(cv_ridge, main = "Ridge Regression: CV Deviance vs log(Lambda)")
+
+cat("Optimal lambda (min):", cv_ridge$lambda.min, "\n")
+cat("Optimal lambda (1se):", cv_ridge$lambda.1se, "\n")
+
+# Coefficients at optimal lambda
+coef(cv_ridge, s = "lambda.min")
+```
+
+### Lasso Regression 
+
+```{r}
+set.seed(42)
+cv_lasso <- cv.glmnet(x_train, y_train, family = "binomial", alpha = 1, nfolds = 10)
+plot(cv_lasso, main = "Lasso Regression: CV Deviance vs log(Lambda)")
+
+cat("Optimal lambda (min):", cv_lasso$lambda.min, "\n")
+cat("Optimal lambda (1se):", cv_lasso$lambda.1se, "\n")
+
+coef(cv_lasso, s = "lambda.min")
+```
+
+### Elastic Net 
+
+```{r}
+model_enet <- train(
+  stroke ~ .,
+  data = train_data,
+  method = "glmnet",
+  trControl = ctrl,
+  metric = "ROC",
+  tuneGrid = expand.grid(
+    alpha = seq(0, 1, by = 0.25),
+    lambda = 10^seq(-4, -1, length = 20)
+  )
+)
+
+plot(model_enet)
+cat("Best alpha:", model_enet$bestTune$alpha, "\n")
+cat("Best lambda:", model_enet$bestTune$lambda, "\n")
+cat("Elastic Net CV AUC:", round(max(model_enet$results$ROC), 4), "\n")
+```
+
+## Model 3: LDA and QDA
+
+### Linear Discriminant Analysis
+
+```{r}
+model_lda <- train(
+  stroke ~ .,
+  data = train_data,
+  method = "lda",
+  trControl = ctrl,
+  metric = "ROC"
+)
+
+cat("LDA CV AUC:", round(max(model_lda$results$ROC), 4), "\n")
+```
+
+### Quadratic Discriminant Analysis
+
+```{r}
+qda_vars <- c("age", "avg_glucose_level", "bmi", "stroke")
+model_qda <- train(
+  stroke ~ .,
+  data = train_data[, qda_vars],
+  method = "qda",
+  trControl = ctrl,
+  metric = "ROC"
+)
+
+cat("QDA CV AUC (numeric predictors only):", round(max(model_qda$results$ROC), 4), "\n")
+```
+
+## Model 4: Naive Bayes and KNN
+
+### Naive Bayes
+
+```{r}
+model_nb <- train(
+  stroke ~ .,
+  data = train_data,
+  method = "naive_bayes",
+  trControl = ctrl,
+  metric = "ROC"
+)
+
+cat("Naive Bayes CV AUC:", round(max(model_nb$results$ROC), 4), "\n")
+```
+
+### K-Nearest Neighbours
+
+```{r}
+model_knn <- train(
+  stroke ~ .,
+  data = train_data,
+  method = "knn",
+  trControl = ctrl,
+  metric = "ROC",
+  tuneGrid = data.frame(k = seq(3, 51, by = 2)),
+  preProcess = c("center", "scale")
+)
+
+plot(model_knn, main = "KNN: AUC vs Number of Neighbours")
+cat("KNN Best k:", model_knn$bestTune$k, "\n")
+cat("KNN CV AUC:", round(max(model_knn$results$ROC), 4), "\n")
+```
+
+## Model 5: Decision Tre
+
+```{r}
+model_tree <- train(
+  stroke ~ .,
+  data = train_data,
+  method = "rpart",
+  trControl = ctrl,
+  metric = "ROC",
+  tuneLength = 10
+)
+
+# Plot the tree
+rpart.plot(model_tree$finalModel, main = "Decision Tree for Stroke Prediction",
+           extra = 106, under = TRUE, roundint = FALSE)
+
+cat("Decision Tree CV AUC:", round(max(model_tree$results$ROC), 4), "\n")
+```
+
+## Model 6: Random Forest
+
+```{r}
+model_rf <- train(
+  stroke ~ .,
+  data = train_data,
+  method = "rf",
+  trControl = ctrl,
+  metric = "ROC",
+  tuneGrid = data.frame(mtry = c(2, 3, 4, 5, 7, 10)),
+  ntree = 100,
+  importance = TRUE
+)
+
+plot(model_rf, main = "Random Forest: AUC vs mtry")
+cat("Random Forest Best mtry:", model_rf$bestTune$mtry, "\n")
+cat("Random Forest CV AUC:", round(max(model_rf$results$ROC), 4), "\n")
+```
+
+```{r}
+
+var_imp <- varImp(model_rf)
+plot(var_imp, top = 10, main = "Random Forest: Variable Importance")
+```
+
+## Model 7: Gradient Boosting Machine 
+
+```{r}
+model_gbm <- train(
+  stroke ~ .,
+  data = train_data,
+  method = "gbm",
+  trControl = ctrl,
+  metric = "ROC",
+  tuneGrid = expand.grid(
+    n.trees = c(100, 200, 500),
+    interaction.depth = c(1, 3, 5),
+    shrinkage = c(0.01, 0.1),
+    n.minobsinnode = 10
+  ),
+  verbose = FALSE
+)
+
+plot(model_gbm, main = "GBM Tuning Results")
+cat("GBM Best Parameters:\n")
+print(model_gbm$bestTune)
+cat("GBM CV AUC:", round(max(model_gbm$results$ROC), 4), "\n")
+```
+
+```{r}
+var_imp_gbm <- varImp(model_gbm)
+plot(var_imp_gbm, top = 10, main = "GBM: Variable Importance")
+```
+
+
+## Cross-Validation Performance Comparison
+
+```{r}
+model_list <- list(
+  "Logistic Regression" = model_lr,
+  "Elastic Net" = model_enet,
+  "LDA" = model_lda,
+  "Naive Bayes" = model_nb,
+  "KNN" = model_knn,
+  "Decision Tree" = model_tree,
+  "Random Forest" = model_rf,
+  "GBM" = model_gbm
+)
+
+resamps <- resamples(model_list)
+summary(resamps)
+```
+
+```{r}
+bwplot(resamps, metric = "ROC",
+       main = "Cross-Validated AUC Comparison Across Models")
+```
+
+```{r}
+dotplot(resamps, metric = "ROC",
+        main = "Model Performance: AUC (with 95% CI)")
+```
+
+## Test Set Evaluation
+
+```{r}
+pred_lr <- predict(model_lr, test_data, type = "prob")$Yes
+pred_enet <- predict(model_enet, test_data, type = "prob")$Yes
+pred_lda <- predict(model_lda, test_data, type = "prob")$Yes
+pred_nb <- predict(model_nb, test_data, type = "prob")$Yes
+pred_knn <- predict(model_knn, test_data, type = "prob")$Yes
+pred_tree <- predict(model_tree, test_data, type = "prob")$Yes
+pred_rf <- predict(model_rf, test_data, type = "prob")$Yes
+pred_gbm <- predict(model_gbm, test_data, type = "prob")$Yes
+
+pred_ridge <- predict(cv_ridge, x_test, s = "lambda.min", type = "response")[, 1]
+pred_lasso <- predict(cv_lasso, x_test, s = "lambda.min", type = "response")[, 1]
+```
+
+### ROC Curves
+
+```{r}
+y_test_factor <- test_data$stroke
+
+roc_lr <- roc(y_test_factor, pred_lr, levels = c("No", "Yes"))
+roc_enet <- roc(y_test_factor, pred_enet, levels = c("No", "Yes"))
+roc_lda <- roc(y_test_factor, pred_lda, levels = c("No", "Yes"))
+roc_nb <- roc(y_test_factor, pred_nb, levels = c("No", "Yes"))
+roc_knn <- roc(y_test_factor, pred_knn, levels = c("No", "Yes"))
+roc_tree <- roc(y_test_factor, pred_tree, levels = c("No", "Yes"))
+roc_rf <- roc(y_test_factor, pred_rf, levels = c("No", "Yes"))
+roc_gbm <- roc(y_test_factor, pred_gbm, levels = c("No", "Yes"))
+roc_ridge <- roc(y_test, pred_ridge)
+roc_lasso <- roc(y_test, pred_lasso)
+
+# Plot all ROC curves
+plot(roc_lr, col = "blue", lwd = 2, main = "ROC Curves: All Models on Test Set")
+plot(roc_enet, col = "darkgreen", lwd = 2, add = TRUE)
+plot(roc_lda, col = "purple", lwd = 2, add = TRUE)
+plot(roc_nb, col = "orange", lwd = 2, add = TRUE)
+plot(roc_rf, col = "red", lwd = 2, add = TRUE)
+plot(roc_gbm, col = "darkred", lwd = 2, add = TRUE)
+plot(roc_tree, col = "brown", lwd = 2, add = TRUE)
+plot(roc_ridge, col = "cyan", lwd = 2, add = TRUE)
+plot(roc_lasso, col = "magenta", lwd = 2, add = TRUE)
+
+legend("bottomright",
+       legend = c(
+         paste0("Logistic (AUC=", round(auc(roc_lr), 3), ")"),
+         paste0("Elastic Net (AUC=", round(auc(roc_enet), 3), ")"),
+         paste0("LDA (AUC=", round(auc(roc_lda), 3), ")"),
+         paste0("Naive Bayes (AUC=", round(auc(roc_nb), 3), ")"),
+         paste0("Random Forest (AUC=", round(auc(roc_rf), 3), ")"),
+         paste0("GBM (AUC=", round(auc(roc_gbm), 3), ")"),
+         paste0("Decision Tree (AUC=", round(auc(roc_tree), 3), ")"),
+         paste0("Ridge (AUC=", round(auc(roc_ridge), 3), ")"),
+         paste0("Lasso (AUC=", round(auc(roc_lasso), 3), ")")
+       ),
+       col = c("blue", "darkgreen", "purple", "orange", "red",
+               "darkred", "brown", "cyan", "magenta"),
+       lwd = 2, cex = 0.7)
+```
+
+### Test Set Summary Table
+
+```{r}
+compute_metrics <- function(roc_obj, model_name) {
+  best <- coords(roc_obj, "best", ret = c("threshold", "sensitivity", "specificity",
+                                            "ppv", "npv"))
+  data.frame(
+    Model = model_name,
+    AUC = round(auc(roc_obj), 4),
+    Sensitivity = round(best$sensitivity, 4),
+    Specificity = round(best$specificity, 4),
+    PPV = round(best$ppv, 4),
+    NPV = round(best$npv, 4),
+    Threshold = round(best$threshold, 4)
+  )
+}
+
+perf_table <- bind_rows(
+  compute_metrics(roc_lr, "Logistic Regression"),
+  compute_metrics(roc_enet, "Elastic Net"),
+  compute_metrics(roc_lda, "LDA"),
+  compute_metrics(roc_nb, "Naive Bayes"),
+  compute_metrics(roc_rf, "Random Forest"),
+  compute_metrics(roc_gbm, "GBM"),
+  compute_metrics(roc_tree, "Decision Tree"),
+  compute_metrics(roc_ridge, "Ridge"),
+  compute_metrics(roc_lasso, "Lasso")
+) %>%
+  arrange(desc(AUC))
+
+perf_table %>%
+  kable(caption = "Test Set Performance Summary (All Models)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover")) %>%
+  row_spec(1, bold = TRUE, background = "#e6f3e6")
+```
+
+# Bootstrap 
+
+```{r}
+boot_auc <- function(data, indices) {
+  boot_data <- data[indices, ]
+
+  fit <- glm(stroke ~ ., data = boot_data, family = "binomial")
+
+  pred_boot <- predict(fit, boot_data, type = "response")
+  auc_boot <- auc(roc(boot_data$stroke, pred_boot, levels = c("No", "Yes"), quiet = TRUE))
+
+  pred_orig <- predict(fit, data, type = "response")
+  auc_orig <- auc(roc(data$stroke, pred_orig, levels = c("No", "Yes"), quiet = TRUE))
+
+  optimism <- auc_boot - auc_orig
+  return(c(auc_boot, auc_orig, optimism))
+}
+
+set.seed(42)
+boot_results <- boot(data = train_data, statistic = boot_auc, R = 200)
+
+apparent_auc <- mean(boot_results$t[, 1])
+test_auc_boot <- mean(boot_results$t[, 2])
+optimism <- mean(boot_results$t[, 3])
+corrected_auc <- apparent_auc - optimism
+
+cat("Bootstrap Results (200 iterations):\n")
+cat("Apparent AUC:", round(apparent_auc, 4), "\n")
+cat("Average optimism:", round(optimism, 4), "\n")
+cat("Optimism-corrected AUC:", round(corrected_auc, 4), "\n")
+```
+
+## Calibration 
+
+```{r}
+cal_data <- data.frame(
+  observed = ifelse(test_data$stroke == "Yes", 1, 0),
+  pred_lr = pred_lr,
+  pred_rf = pred_rf,
+  pred_gbm = pred_gbm
+)
+
+par(mfrow = c(1, 3))
+
+for (model_name in c("pred_lr", "pred_rf", "pred_gbm")) {
+  cal_fit <- lowess(cal_data[[model_name]], cal_data$observed)
+  plot(cal_fit$x, cal_fit$y, type = "l", col = "blue", lwd = 2,
+       xlab = "Predicted Probability", ylab = "Observed Proportion",
+       main = paste("Calibration:", gsub("pred_", "", model_name)),
+       xlim = c(0, 1), ylim = c(0, 1))
+  abline(0, 1, col = "red", lty = 2)
+}
+par(mfrow = c(1, 1))
+```
+
+## Decision Curve
+
+```{r}
+dca_data <- data.frame(
+  stroke = ifelse(test_data$stroke == "Yes", 1, 0),
+  logistic = pred_lr,
+  random_forest = pred_rf,
+  gbm = pred_gbm,
+  lasso = pred_lasso
+)
+
+dca_result <- dca(
+  stroke ~ logistic + random_forest + gbm + lasso,
+  data = dca_data,
+  thresholds = seq(0, 0.3, by = 0.01)
+)
+
+plot(dca_result,
+     smooth = TRUE) +
+  ggplot2::labs(title = "Decision Curve Analysis: Clinical Usefulness of Stroke Models",
+                x = "Threshold Probability",
+                y = "Net Benefit") +
+  ggplot2::theme_minimal()
+```
+
+```{r}
+cat("
+Decision Curve Analysis Interpretation:
+- The x-axis shows threshold probabilities (at what predicted risk would we intervene).
+- The y-axis shows net benefit (benefit of true positives minus cost of false positives).
+- A model is clinically useful if its net benefit curve is above 'Treat None' and 'Treat All'.
+- For stroke screening, thresholds of 2-10% are most clinically relevant given
+  the ~5% baseline stroke prevalence.
+")
+```
+
+## Missing Data Analysis 
+
+```{r}
+train_mean <- df_mean_imp[train_index, ]
+test_mean <- df_mean_imp[-train_index, ]
+
+model_lr_mean <- train(
+  stroke ~ .,
+  data = train_mean,
+  method = "glm",
+  family = "binomial",
+  trControl = ctrl,
+  metric = "ROC"
+)
+
+pred_lr_mean <- predict(model_lr_mean, test_mean, type = "prob")$Yes
+roc_lr_mean <- roc(test_mean$stroke, pred_lr_mean, levels = c("No", "Yes"))
+
+cat("Logistic Regression - Missing Data Comparison:\n")
+cat("MICE Imputation AUC:", round(auc(roc_lr), 4), "\n")
+cat("Mean Imputation AUC:", round(auc(roc_lr_mean), 4), "\n")
+cat("Difference:", round(auc(roc_lr) - auc(roc_lr_mean), 4), "\n")
+```
+
+```{r}
+df_for_mice <- df  
+df_numeric <- df_for_mice %>%
+  mutate(
+    hypertension = as.numeric(hypertension) - 1,
+    heart_disease = as.numeric(heart_disease) - 1,
+    stroke = as.numeric(stroke) - 1
+  )
+
+mice_imp2 <- mice(df_numeric, m = 5, method = "pmm", maxit = 10, seed = 42, printFlag = FALSE)
+
+mice_aucs <- numeric(5)
+for (i in 1:5) {
+  imp_data <- complete(mice_imp2, i)
+  
+  imp_data <- imp_data %>%
+    mutate(
+      gender = factor(gender),
+      ever_married = factor(ever_married),
+      work_type = factor(work_type),
+      Residence_type = factor(Residence_type),
+      smoking_status = factor(smoking_status),
+      hypertension = factor(hypertension, levels = c(0, 1), labels = c("No", "Yes")),
+      heart_disease = factor(heart_disease, levels = c(0, 1), labels = c("No", "Yes")),
+      stroke = factor(stroke, levels = c(0, 1), labels = c("No", "Yes"))
+    ) %>%
+    droplevels()
+  
+  train_imp <- imp_data[train_index, ] %>% droplevels()
+  test_imp <- imp_data[-train_index, ] %>% droplevels()
+  
+  fit <- glm(stroke ~ ., data = train_imp, family = "binomial")
+  pred <- predict(fit, test_imp, type = "response")
+  mice_aucs[i] <- auc(roc(test_imp$stroke, pred, levels = c("No", "Yes"), quiet = TRUE))
+}
+
+cat("\nMICE Pooled Results (5 imputations):\n")
+cat("Individual AUCs:", round(mice_aucs, 4), "\n")
+cat("Mean AUC:", round(mean(mice_aucs), 4), "\n")
+cat("SD AUC:", round(sd(mice_aucs), 4), "\n")
+```
+
+## Nonlinear Effect
+
+```{r}
+library(splines)
+
+model_spline <- glm(
+  stroke ~ ns(age, df = 4) + ns(avg_glucose_level, df = 3) + ns(bmi, df = 3) +
+    gender + hypertension + heart_disease + ever_married +
+    work_type + Residence_type + smoking_status,
+  data = train_data,
+  family = "binomial"
+)
+
+cat("Linear model AIC:", AIC(model_lr$finalModel), "\n")
+cat("Spline model AIC:", AIC(model_spline), "\n")
+
+pred_spline <- predict(model_spline, test_data, type = "response")
+roc_spline <- roc(test_data$stroke, pred_spline, levels = c("No", "Yes"))
+cat("Spline model test AUC:", round(auc(roc_spline), 4), "\n")
+```
+
+```{r}
+age_seq <- seq(min(train_data$age), max(train_data$age), length.out = 100)
+
+ref <- train_data[1, ]
+age_pred_df <- ref[rep(1, 100), ]
+age_pred_df$age <- age_seq
+rownames(age_pred_df) <- NULL
+
+age_pred_df$pred_linear <- predict(model_lr, newdata = age_pred_df, type = "prob")$Yes
+age_pred_df$pred_spline <- predict(model_spline, newdata = age_pred_df, type = "response")
+
+ggplot(age_pred_df, aes(x = age)) +
+  geom_line(aes(y = pred_linear, colour = "Linear"), linewidth = 1) +
+  geom_line(aes(y = pred_spline, colour = "Spline"), linewidth = 1) +
+  labs(title = "Effect of Age on Stroke Probability: Linear vs Spline",
+       x = "Age", y = "Predicted P(Stroke)", colour = "Model") +
+  theme_minimal()
+```
+
+
+
+```{r final-summary}
+cat("=" |> rep(60) |> paste(collapse = ""), "\n")
+cat("FINAL RESULTS SUMMARY\n")
+cat("=" |> rep(60) |> paste(collapse = ""), "\n\n")
+
+perf_table %>%
+  kable(caption = "Final Model Performance Comparison (Test Set)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover")) %>%
+  row_spec(1, bold = TRUE, background = "#e6f3e6")
+```
+
+
+
+```{r}
+sessionInfo()
+```
+```{r}
+library(ggplot2)
+
+perf_table %>%
+  ggplot(aes(x = reorder(Model, -AUC), y = AUC)) +
+  geom_col(fill = "#0D7377", width = 0.7) +
+  geom_text(aes(label = round(AUC, 3)), vjust = -0.5, size = 3.5) +
+  coord_cartesian(ylim = c(0.7, 0.9)) +
+  labs(title = "Test Set AUC Comparison",
+       x = "", y = "AUC") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
